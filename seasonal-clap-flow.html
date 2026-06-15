@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Seasonal Clap Flow</title>
+  <style>
+    html,
+    body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #fff;
+      color: #090909;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background: #fff;
+      cursor: crosshair;
+    }
+
+    .hud {
+      position: fixed;
+      left: 18px;
+      bottom: 16px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: #111;
+      mix-blend-mode: multiply;
+      user-select: none;
+      z-index: 2;
+    }
+
+    .season {
+      min-width: 3.5em;
+      font-size: 12px;
+      letter-spacing: .16em;
+      text-transform: uppercase;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid #111;
+      border-radius: 999px;
+      background: #fff;
+      color: #111;
+      width: 38px;
+      height: 38px;
+      font-size: 20px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    button:focus-visible {
+      outline: 2px solid #111;
+      outline-offset: 3px;
+    }
+
+    .meter {
+      width: 72px;
+      height: 1px;
+      background: #bbb;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .meter i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      background: #111;
+    }
+
+    .hint {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      font-size: 11px;
+      letter-spacing: .08em;
+      opacity: .55;
+      user-select: none;
+    }
+
+    @media (max-width: 640px) {
+      .hint {
+        display: none;
+      }
+
+      .hud {
+        left: 12px;
+        bottom: 12px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+  <div class="hud">
+    <button id="mic" title="开启麦克风 / 手动拍手">◌</button>
+    <div class="season" id="season">冬眠</div>
+    <div class="meter"><i id="meter"></i></div>
+  </div>
+  <div class="hint">clap / click / space</div>
+
+  <script>
+    const canvas = document.getElementById("stage");
+    const ctx = canvas.getContext("2d");
+    const micBtn = document.getElementById("mic");
+    const seasonEl = document.getElementById("season");
+    const meterEl = document.getElementById("meter");
+
+    const DPR = Math.min(window.devicePixelRatio || 1, 2);
+    const seasons = [
+      { name: "春 / 萌芽", mode: "spring" },
+      { name: "夏 / 盛放", mode: "summer" },
+      { name: "秋 / 枯萎", mode: "autumn" },
+      { name: "冬 / 裂痕", mode: "winter" }
+    ];
+
+    let w = 0;
+    let h = 0;
+    let frame = 0;
+    let seasonIndex = -1;
+    let clapPulse = 0;
+    let audioLevel = 0;
+    let ambientLevel = 0.06;
+    let previousAudioLevel = 0;
+    let lastClap = 0;
+    let summerFlash = 0;
+    let nextFlash = 0;
+    const petals = [];
+    const cracks = [];
+    const rain = [];
+
+    function resize() {
+      w = window.innerWidth;
+      h = window.innerHeight;
+      canvas.width = Math.floor(w * DPR);
+      canvas.height = Math.floor(h * DPR);
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      rain.length = 0;
+      const count = Math.floor((w * h) / 9000);
+      for (let i = 0; i < count; i++) {
+        rain.push({
+          x: Math.random() * w,
+          y: Math.random() * h,
+          l: 10 + Math.random() * 32,
+          v: 4 + Math.random() * 8,
+          drift: -0.4 + Math.random() * 0.8
+        });
+      }
+    }
+
+    function easeOut(t) {
+      return 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+    }
+
+    function noise1(a, b = 0) {
+      return Math.sin(a * 1.73 + b * 3.91) * 0.5 + Math.sin(a * 4.81 - b * 1.32) * 0.28 + Math.sin(a * 9.1 + b) * 0.13;
+    }
+
+    function season() {
+      if (seasonIndex < 0) return { name: "冬眠", mode: "idle" };
+      return seasons[seasonIndex % seasons.length];
+    }
+
+    function triggerSeason() {
+      seasonIndex = (seasonIndex + 1) % seasons.length;
+      clapPulse = 1;
+      seasonEl.textContent = season().name;
+      if (season().mode === "summer") {
+        nextFlash = performance.now() + 700;
+      }
+      if (season().mode === "autumn") {
+        for (let i = 0; i < 38; i++) spawnPetal(true);
+      }
+      if (season().mode === "winter") {
+        cracks.length = 0;
+      }
+    }
+
+    function spawnPetal(burst = false) {
+      const cx = w * 0.5 + (Math.random() - 0.5) * Math.min(w * 0.28, 210);
+      const y = h * (0.16 + Math.random() * 0.66);
+      petals.push({
+        x: cx,
+        y,
+        r: 3 + Math.random() * 11,
+        vx: (Math.random() - 0.5) * (burst ? 4 : 1.7),
+        vy: 1 + Math.random() * (burst ? 4 : 2),
+        spin: Math.random() * Math.PI,
+        life: 1,
+        wobble: Math.random() * 100
+      });
+    }
+
+    function spawnCrack() {
+      const x = w * (0.18 + Math.random() * 0.64);
+      const y = h * (0.14 + Math.random() * 0.68);
+      const branches = [];
+      let angle = -Math.PI * 0.5 + (Math.random() - 0.5) * 1.8;
+      let len = 18 + Math.random() * 58;
+      for (let i = 0; i < 6; i++) {
+        angle += (Math.random() - 0.5) * 1.25;
+        branches.push({ angle, len: len * (0.6 + Math.random() * 0.5) });
+        len *= 0.75;
+      }
+      cracks.push({ x, y, branches, life: 1 });
+    }
+
+    function drawFlow(t) {
+      const mode = season().mode;
+      const centerX = w * 0.5;
+      const top = -h * 0.15;
+      const bottom = h * 1.12;
+      const height = bottom - top;
+      const winter = mode === "winter";
+      const autumn = mode === "autumn";
+      const summer = mode === "summer";
+      const spring = mode === "spring";
+      const idle = mode === "idle";
+      const lines = winter ? 7 : 11;
+      const layers = idle ? 7 : lines;
+      const rise = (t * (winter ? 0.00009 : 0.00018)) % 1;
+
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      for (let l = 0; l < layers; l++) {
+        const offset = (l - (layers - 1) / 2) * (winter ? 5.2 : 7.8);
+        const depth = l / Math.max(1, layers - 1);
+        const widthBase = Math.min(w, h) * (winter ? 0.055 : 0.095);
+        const amp = Math.min(w * 0.22, 180) * (winter ? 0.58 : 1);
+        ctx.beginPath();
+
+        for (let i = 0; i <= 190; i++) {
+          const p = i / 190;
+          const y = bottom - p * height;
+          const q = (y - top) / height;
+          let phase = (q + rise) * 7.3 + t * (winter ? 0.00045 : 0.00085) + depth * 1.2;
+          let x = centerX + noise1(phase, depth) * amp;
+
+          if (summer) {
+            const bloom = Math.sin(q * 9 * Math.PI - t * 0.003);
+            x += Math.sign(bloom) * Math.pow(Math.abs(bloom), 5) * widthBase * 1.8;
+            x += Math.sin(q * 26 + t * 0.002 + depth * 4) * 14;
+          }
+
+          if (spring) {
+            const sprout = Math.max(0, Math.sin(q * 8 * Math.PI + t * 0.002 + depth));
+            x += sprout * Math.sin(q * 18 + depth * 8) * widthBase;
+          }
+
+          if (autumn) {
+            const wilt = easeOut(q);
+            x += Math.sin(q * 17 + depth * 3) * 13 * wilt;
+            x -= Math.pow(q, 2) * 42 * Math.sin(depth * 7);
+          }
+
+          if (winter) {
+            const steps = 11;
+            x = Math.round(x / steps) * steps;
+            x += Math.sign(Math.sin(q * 17 + depth)) * (8 + depth * 8);
+          }
+
+          const tube = Math.sin(q * Math.PI) * widthBase;
+          const side = Math.sin(depth * Math.PI * 2 + q * 0.75) * tube;
+          x += side + offset;
+
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+
+        const weight = (l % 3 === 0 ? 5.5 : 1.35) + clapPulse * 4 * (1 - depth);
+        ctx.strokeStyle = "#050505";
+        ctx.globalAlpha = l % 3 === 0 ? 0.98 : 0.76;
+        ctx.lineWidth = winter ? Math.max(1, weight * 0.55) : weight;
+        ctx.stroke();
+      }
+
+      ctx.globalAlpha = 1;
+    }
+
+    function drawRain(t) {
+      const mode = season().mode;
+      if (mode !== "spring" && mode !== "summer") return;
+      const heavy = mode === "summer";
+      ctx.strokeStyle = "#050505";
+      ctx.lineCap = "round";
+      ctx.globalAlpha = heavy ? 0.62 : 0.34;
+      ctx.lineWidth = heavy ? 1.7 : 0.85;
+      for (const r of rain) {
+        r.y += r.v * (heavy ? 1.85 : 0.9);
+        r.x += r.drift;
+        if (r.y > h + 60) {
+          r.y = -60;
+          r.x = Math.random() * w;
+        }
+        ctx.beginPath();
+        ctx.moveTo(r.x, r.y);
+        ctx.lineTo(r.x + r.drift * 5, r.y + r.l * (heavy ? 1.35 : 0.82));
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function drawFlash(now) {
+      if (season().mode !== "summer") return;
+      if (now > nextFlash) {
+        summerFlash = 1;
+        nextFlash = now + 2000 + Math.random() * 1000;
+      }
+      if (summerFlash <= 0) return;
+      ctx.save();
+      ctx.globalAlpha = summerFlash * 0.82;
+      ctx.fillStyle = "#050505";
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      let x = w * (0.2 + Math.random() * 0.6);
+      ctx.moveTo(x, -20);
+      for (let y = 0; y < h * 0.75; y += 42) {
+        x += (Math.random() - 0.5) * 90;
+        ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+      summerFlash *= 0.75;
+    }
+
+    function drawPetals() {
+      if (season().mode === "autumn" && frame % 3 === 0 && petals.length < 160) spawnPetal();
+      for (let i = petals.length - 1; i >= 0; i--) {
+        const p = petals[i];
+        p.life -= 0.006;
+        p.x += p.vx + Math.sin(frame * 0.03 + p.wobble) * 0.45;
+        p.y += p.vy;
+        p.spin += 0.04;
+        if (p.life <= 0 || p.y > h + 40) {
+          petals.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.spin);
+        ctx.globalAlpha = Math.max(0, p.life) * 0.9;
+        ctx.strokeStyle = "#050505";
+        ctx.fillStyle = "#fff";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, p.r * 0.5, p.r * 1.2, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function drawCracks() {
+      if (season().mode === "winter" && frame % 115 === 0) spawnCrack();
+      for (let i = cracks.length - 1; i >= 0; i--) {
+        const c = cracks[i];
+        c.life -= 0.008;
+        if (c.life <= 0) {
+          cracks.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        ctx.globalAlpha = Math.sin(Math.min(1, c.life) * Math.PI) * 0.9;
+        ctx.strokeStyle = "#050505";
+        ctx.lineWidth = 1.1;
+        let x = 0;
+        let y = 0;
+        for (const b of c.branches) {
+          const nx = x + Math.cos(b.angle) * b.len;
+          const ny = y + Math.sin(b.angle) * b.len;
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.lineTo(nx, ny);
+          ctx.stroke();
+          if (Math.random() > 0.45) {
+            ctx.beginPath();
+            ctx.moveTo(nx, ny);
+            ctx.lineTo(nx + Math.cos(b.angle + 1.2) * b.len * 0.35, ny + Math.sin(b.angle + 1.2) * b.len * 0.35);
+            ctx.stroke();
+          }
+          x = nx;
+          y = ny;
+        }
+        ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function draw(now) {
+      frame++;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, w, h);
+      drawRain(now);
+      drawFlow(now);
+      drawPetals();
+      drawCracks();
+      drawFlash(now);
+      clapPulse *= 0.92;
+      meterEl.style.width = `${Math.min(100, audioLevel * 220)}%`;
+      requestAnimationFrame(draw);
+    }
+
+    async function startMic() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+          }
+        });
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        const audio = new AudioContext();
+        const source = audio.createMediaStreamSource(stream);
+        const analyser = audio.createAnalyser();
+        analyser.fftSize = 1024;
+        analyser.smoothingTimeConstant = 0.72;
+        source.connect(analyser);
+        const data = new Uint8Array(analyser.fftSize);
+        micBtn.textContent = "●";
+        function listen() {
+          analyser.getByteTimeDomainData(data);
+          let sum = 0;
+          let peak = 0;
+          for (let i = 0; i < data.length; i++) {
+            const v = (data[i] - 128) / 128;
+            const a = Math.abs(v);
+            sum += v * v;
+            if (a > peak) peak = a;
+          }
+          const rms = Math.sqrt(sum / data.length);
+          previousAudioLevel = audioLevel;
+          audioLevel = rms * 1.05 + peak * 0.32;
+          const now = performance.now();
+
+          const attack = audioLevel - previousAudioLevel;
+          const loudEnough = peak > Math.max(0.62, ambientLevel + 0.34);
+          const sharpEnough = attack > 0.18 || peak > 0.78;
+          const notSpeechLike = rms > Math.max(0.16, ambientLevel * 1.9);
+          const cooledDown = now - lastClap > 950;
+
+          if (loudEnough && sharpEnough && notSpeechLike && cooledDown) {
+            lastClap = now;
+            triggerSeason();
+          }
+
+          if (!loudEnough) {
+            ambientLevel = ambientLevel * 0.985 + audioLevel * 0.015;
+          }
+          requestAnimationFrame(listen);
+        }
+        listen();
+      } catch (error) {
+        micBtn.textContent = "◌";
+        seasonEl.textContent = "点击切换";
+      }
+    }
+
+    micBtn.addEventListener("click", () => {
+      if (navigator.mediaDevices && seasonIndex < 0) startMic();
+      triggerSeason();
+    });
+
+    window.addEventListener("pointerdown", (event) => {
+      if (event.target === micBtn) return;
+      triggerSeason();
+    });
+
+    window.addEventListener("keydown", (event) => {
+      if (event.code === "Space") {
+        event.preventDefault();
+        triggerSeason();
+      }
+    });
+
+    window.addEventListener("resize", resize);
+    resize();
+    seasonEl.textContent = "点击开始";
+    requestAnimationFrame(draw);
+  </script>
+</body>
+</html>
